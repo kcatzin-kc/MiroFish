@@ -125,6 +125,10 @@ LLM_MODEL_NAME=qwen-plus
 # Zep Cloud 配置
 # 每月免费额度即可支撑简单使用：https://app.getzep.com/
 ZEP_API_KEY=your_zep_api_key
+
+# 模拟结束时等待 Zep Cloud 处理完片段的秒数（图谱写入等待也会使用）。
+# 超时后保留该次运行并给出警告，报告仍然可以生成。默认：1800。
+# ZEP_INGESTION_TIMEOUT_SECONDS=1800
 ```
 
 #### 2. 安装依赖

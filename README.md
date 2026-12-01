@@ -129,6 +129,11 @@ LLM_MODEL_NAME=qwen-plus
 # Zep Cloud Configuration
 # Free monthly quota is sufficient for simple usage: https://app.getzep.com/
 ZEP_API_KEY=your_zep_api_key
+
+# Seconds to wait for Zep Cloud to finish processing episodes at the end of a
+# simulation (also used by graph ingestion waits). If the wait expires, the
+# run is kept with a warning so a report can still be generated. Default: 1800.
+# ZEP_INGESTION_TIMEOUT_SECONDS=1800
 ```
 
 #### 2. Install Dependencies

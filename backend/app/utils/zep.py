@@ -23,9 +23,40 @@ ZEP_CLOUD_BASE_URL = "https://api.getzep.com/api/v2"
 # MiroFish used before introducing the shared client. This is an internal
 # integration policy, not a deployment setting users need to tune.
 ZEP_HTTP_REQUEST_TIMEOUT_SECONDS = 60.0
-# Zep ingestion is asynchronous and may take several minutes. Preserve the
-# original GraphBuilder deadline while keeping it separate from HTTP timeout.
-ZEP_INGESTION_WAIT_TIMEOUT_SECONDS = 600
+# Zep ingestion is asynchronous. This wait is separate from the HTTP request
+# timeout and applies to simulation finalization and graph-build episode waits.
+# Override with ZEP_INGESTION_TIMEOUT_SECONDS. Invalid values fall back to the
+# default so a typo cannot silently shrink the deadline to zero.
+DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS = 1800
+
+
+def zep_ingestion_wait_timeout_seconds() -> int:
+    """Return how long to wait for Zep Cloud to finish processing episodes."""
+
+    raw = os.environ.get("ZEP_INGESTION_TIMEOUT_SECONDS")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid ZEP_INGESTION_TIMEOUT_SECONDS=%r; using %s",
+            raw,
+            DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS,
+        )
+        return DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS
+    if value <= 0:
+        logger.warning(
+            "ZEP_INGESTION_TIMEOUT_SECONDS must be positive; using %s",
+            DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS,
+        )
+        return DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS
+    return value
+
+
+# Default deadline kept for callers that only need the documented fallback.
+# Live waits should call zep_ingestion_wait_timeout_seconds().
+ZEP_INGESTION_WAIT_TIMEOUT_SECONDS = DEFAULT_ZEP_INGESTION_TIMEOUT_SECONDS
 MAX_ZEP_SEARCH_QUERY_CHARS = 400
 MAX_ZEP_SEARCH_RESULTS = 50
 

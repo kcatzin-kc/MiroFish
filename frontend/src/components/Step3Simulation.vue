@@ -91,15 +91,57 @@
       </div>
 
       <div class="action-controls">
+        <button
+          v-if="phase > 0"
+          type="button"
+          class="action-btn secondary"
+          :disabled="isStarting || isGeneratingReport"
+          @click="requestRestart"
+        >
+          {{ $t('step3.restartSim') }}
+        </button>
         <button 
           class="action-btn primary"
           :disabled="phase !== 2 || isGeneratingReport"
+          :title="reportButtonTitle"
           @click="handleNextStep"
         >
           <span v-if="isGeneratingReport" class="loading-spinner-small"></span>
           {{ isGeneratingReport ? $t('step3.generatingReportBtn') : $t('step3.startGenerateReportBtn') }}
           <span v-if="!isGeneratingReport" class="arrow-icon">→</span>
         </button>
+      </div>
+    </div>
+
+    <div v-if="isSavingMemory" class="memory-banner" role="status">
+      <span class="loading-spinner-small dark"></span>
+      <span>{{ savingLabel }}</span>
+      <span class="memory-hint">{{ $t('step3.savingMemoryHint') }}</span>
+    </div>
+    <div v-else-if="memoryWarning" class="memory-warning" role="status">
+      {{ $t('step3.memoryWarning', { count: memoryPendingCount ?? 0 }) }}
+    </div>
+    <div v-if="startError" class="memory-warning" role="alert">
+      {{ startError }}
+    </div>
+
+    <div
+      v-if="showRestartDialog"
+      class="restart-overlay"
+      @click.self="showRestartDialog = false"
+    >
+      <div class="restart-card" role="dialog" aria-modal="true">
+        <h2>{{ $t('step3.restartConfirmTitle') }}</h2>
+        <p>{{ $t('step3.restartConfirmBody') }}</p>
+        <p v-if="isSavingMemory" class="restart-saving">{{ $t('step3.restartConfirmSaving') }}</p>
+        <div class="restart-actions">
+          <button type="button" class="action-btn secondary" @click="showRestartDialog = false">
+            {{ $t('common.cancel') }}
+          </button>
+          <button type="button" class="action-btn primary" @click="confirmRestart">
+            {{ $t('step3.restartConfirmAction') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -296,6 +338,12 @@ import {
   getRunStatusDetail
 } from '../api/simulation'
 import { generateReport } from '../api/report'
+import { claimSimulationAttach } from '../utils/simulationAttachGuard'
+import {
+  isSavingMemoryStatus,
+  isTerminalRun,
+  shouldAttachToRun
+} from '../utils/simulationAttach'
 
 const { t } = useI18n()
 
@@ -321,6 +369,10 @@ const phase = ref(0) // 0: 未开始, 1: 运行中, 2: 已完成
 const isStarting = ref(false)
 const isStopping = ref(false)
 const startError = ref(null)
+const showRestartDialog = ref(false)
+const memoryWarning = ref('')
+const memoryPendingCount = ref(null)
+const terminalAnnounced = ref(false)
 const runStatus = ref({})
 const allActions = ref([]) // 所有动作（增量累积）
 const actionIds = ref(new Set()) // 用于去重的动作ID集合
@@ -360,6 +412,18 @@ const redditElapsedTime = computed(() => {
   return formatElapsedTime(runStatus.value.reddit_current_round || 0)
 })
 
+const isSavingMemory = computed(() => isSavingMemoryStatus(runStatus.value))
+
+const savingLabel = computed(() => {
+  if (memoryPendingCount.value == null) return t('step3.savingMemory')
+  return t('step3.savingMemoryPending', { count: memoryPendingCount.value })
+})
+
+const reportButtonTitle = computed(() => {
+  if (isSavingMemory.value) return t('step3.savingMemoryHint')
+  return ''
+})
+
 // Methods
 const addLog = (msg) => {
   emit('add-log', msg)
@@ -374,13 +438,77 @@ const resetAllState = () => {
   prevTwitterRound.value = 0
   prevRedditRound.value = 0
   startError.value = null
+  memoryWarning.value = ''
+  memoryPendingCount.value = null
+  terminalAnnounced.value = false
   isStarting.value = false
   isStopping.value = false
   stopPolling()  // 停止之前可能存在的轮询
 }
 
-// 启动模拟
-const doStartSimulation = async () => {
+const applyRunStatus = (data, { announce = false } = {}) => {
+  if (!data) return 'idle'
+  runStatus.value = data
+  memoryWarning.value = data.memory_warning || ''
+  const pending = data.memory_pending_count ?? data.pending_episode_count
+  memoryPendingCount.value = pending == null ? null : pending
+
+  const status = data.runner_status
+  if (status === 'failed') {
+    phase.value = 2
+    stopPolling()
+    emit('update-status', 'error')
+    if (announce || !terminalAnnounced.value) {
+      addLog(t('log.simFailed') + (data.error ? `: ${data.error}` : ''))
+      terminalAnnounced.value = true
+    }
+    return 'failed'
+  }
+
+  if (status === 'completed' || status === 'stopped') {
+    phase.value = 2
+    stopPolling()
+    emit('update-status', 'completed')
+    if (!terminalAnnounced.value) {
+      if (announce) {
+        addLog(status === 'stopped' ? t('step3.attachedStopped') : t('step3.attachedCompleted'))
+      } else {
+        addLog(t('log.simCompleted'))
+      }
+      terminalAnnounced.value = true
+    }
+    return 'done'
+  }
+
+  if (isSavingMemoryStatus(data)) {
+    phase.value = 1
+    emit('update-status', 'saving-memory')
+    if (announce) addLog(t('step3.attachedSaving'))
+    return 'saving'
+  }
+
+  if (['starting', 'running', 'paused', 'stopping'].includes(status)) {
+    phase.value = 1
+    emit('update-status', 'processing')
+    if (announce) addLog(t('step3.attachedRunning'))
+    return 'running'
+  }
+
+  return 'idle'
+}
+
+const adoptExisting = async (data) => {
+  const kind = applyRunStatus(data, { announce: true })
+  await fetchRunStatusDetail()
+  if (!detached && !isTerminalRun(data)) {
+    startStatusPolling()
+    startDetailPolling()
+  }
+  return kind
+}
+
+// 启动模拟。只有确认对话框会发送 force。
+const doStartSimulation = async ({ force = false, confirmForce = false } = {}) => {
   if (!props.simulationId) {
     addLog(t('log.errorMissingSimId'))
     return
@@ -398,8 +526,11 @@ const doStartSimulation = async () => {
     const params = {
       simulation_id: props.simulationId,
       platform: 'parallel',
-      force: true,  // 强制重新开始
       enable_graph_memory_update: true  // 开启动态图谱更新
+    }
+    if (force) {
+      params.force = true
+      params.confirm_force = confirmForce === true
     }
     
     if (props.maxRounds) {
@@ -420,9 +551,11 @@ const doStartSimulation = async () => {
       
       phase.value = 1
       runStatus.value = res.data
-      
-      startStatusPolling()
-      startDetailPolling()
+
+      if (!detached) {
+        startStatusPolling()
+        startDetailPolling()
+      }
     } else {
       startError.value = res.error || t('step3.startFailedShort')
       addLog(t('log.startFailed', { error: res.error || t('common.unknownError') }))
@@ -510,52 +643,14 @@ const fetchRunStatus = async () => {
         addLog(`[Community] R${data.reddit_current_round}/${data.total_rounds} | T:${data.reddit_simulated_hours || 0}h | A:${data.reddit_actions_count}`)
         prevRedditRound.value = data.reddit_current_round
       }
-      
-      // 检测模拟是否已完成（通过 runner_status 或平台完成状态判断）
-      const isCompleted = data.runner_status === 'completed' || data.runner_status === 'stopped'
-      const isFailed = data.runner_status === 'failed'
-      
-      // runner_status is authoritative because the backend only publishes a
-      // terminal state after the Zep ingestion barrier has completed.
-      if (isFailed) {
-        addLog(t('log.simFailed') + (data.error ? `: ${data.error}` : ''))
-        phase.value = 2
-        stopPolling()
-        emit('update-status', 'error')
-      } else if (isCompleted) {
-        addLog(t('log.simCompleted'))
-        phase.value = 2
-        stopPolling()
-        emit('update-status', 'completed')
-      }
+
+      // runner_status stays non-terminal while Zep ingestion is in progress.
+      // saving_memory keeps the report button disabled and explains the wait.
+      applyRunStatus(data)
     }
   } catch (err) {
     console.warn('获取运行状态失败:', err)
   }
-}
-
-// 检查所有启用的平台是否已完成
-const checkPlatformsCompleted = (data) => {
-  // 如果没有任何平台数据，返回 false
-  if (!data) return false
-  
-  // 检查各平台的完成状态
-  const twitterCompleted = data.twitter_completed === true
-  const redditCompleted = data.reddit_completed === true
-  
-  // 如果至少有一个平台完成了，检查是否所有启用的平台都完成了
-  // 通过 actions_count 判断平台是否被启用（如果 count > 0 或 running 曾为 true）
-  const twitterEnabled = (data.twitter_actions_count > 0) || data.twitter_running || twitterCompleted
-  const redditEnabled = (data.reddit_actions_count > 0) || data.reddit_running || redditCompleted
-  
-  // 如果没有任何平台被启用，返回 false
-  if (!twitterEnabled && !redditEnabled) return false
-  
-  // 检查所有启用的平台是否都已完成
-  if (twitterEnabled && !twitterCompleted) return false
-  if (redditEnabled && !redditCompleted) return false
-  
-  return true
 }
 
 const fetchRunStatusDetail = async () => {
@@ -688,14 +783,59 @@ watch(() => props.systemLogs?.length, () => {
   })
 })
 
-onMounted(() => {
-  addLog(t('log.step3Init'))
-  if (props.simulationId) {
-    doStartSimulation()
+const requestRestart = () => {
+  showRestartDialog.value = true
+}
+
+const confirmRestart = async () => {
+  showRestartDialog.value = false
+  await doStartSimulation({ force: true, confirmForce: true })
+}
+
+let attachStarted = false
+let detached = false
+
+const attachFromServer = async ({ startIfIdle = false } = {}) => {
+  if (!props.simulationId || detached) return
+  let data = null
+  try {
+    const res = await getRunStatus(props.simulationId)
+    if (res.success) data = res.data
+  } catch (err) {
+    addLog(t('step3.checkStatusFailed', { error: err.message }))
   }
+  if (detached) return
+  if (shouldAttachToRun(data)) {
+    await adoptExisting(data)
+    return
+  }
+  if (startIfIdle) {
+    await doStartSimulation({ force: false })
+  }
+}
+
+onMounted(() => {
+  if (attachStarted) return
+  attachStarted = true
+  addLog(t('log.step3Init'))
+  if (!props.simulationId) return
+
+  const claim = claimSimulationAttach(props.simulationId)
+  if (!claim.leader) {
+    claim.ready.then(async () => {
+      if (detached) return
+      await attachFromServer({ startIfIdle: false })
+    })
+    return
+  }
+
+  attachFromServer({ startIfIdle: true }).finally(() => {
+    claim.release()
+  })
 })
 
 onUnmounted(() => {
+  detached = true
   stopPolling()
 })
 </script>
@@ -895,6 +1035,86 @@ onUnmounted(() => {
 
 .action-btn.primary:hover:not(:disabled) {
   background: #333;
+}
+
+.action-btn.secondary {
+  background: #FFF;
+  color: #111;
+  border: 1px solid #111;
+}
+
+.action-btn.secondary:hover:not(:disabled) {
+  background: #F5F5F5;
+}
+
+.memory-banner,
+.memory-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 24px;
+  font-size: 13px;
+  border-bottom: 1px solid #EAEAEA;
+}
+
+.memory-banner {
+  background: #FAFAFA;
+  color: #111;
+}
+
+.memory-hint {
+  color: #666;
+  font-size: 12px;
+}
+
+.memory-warning {
+  background: #FFF8E8;
+  color: #6A4B00;
+}
+
+.loading-spinner-small.dark {
+  border-color: rgba(0, 0, 0, 0.15);
+  border-top-color: #111;
+}
+
+.restart-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.restart-card {
+  width: min(440px, 100%);
+  background: #FFF;
+  border: 1px solid #EAEAEA;
+  padding: 20px;
+}
+
+.restart-card h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.restart-card p {
+  margin: 0 0 12px;
+  color: #333;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.restart-saving {
+  color: #6A4B00;
+}
+
+.restart-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .action-btn:disabled {

@@ -12,7 +12,11 @@ from . import report_bp
 from ..config import Config
 from ..services.report_agent import ReportAgent, ReportManager, ReportStatus
 from ..services.simulation_manager import SimulationManager
-from ..services.simulation_runner import SimulationRunner, RunnerStatus
+from ..services.simulation_runner import (
+    ACTIVE_RUNNER_STATUSES,
+    RunnerStatus,
+    SimulationRunner,
+)
 from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
 from ..models.project import ProjectManager, ProjectStatus
 from ..models.task import TaskManager, TaskStatus
@@ -83,12 +87,7 @@ def generate_report():
 
         run_state = SimulationRunner.get_run_state(simulation_id)
         updater = ZepGraphMemoryManager.get_updater(simulation_id)
-        active_statuses = {
-            RunnerStatus.STARTING,
-            RunnerStatus.RUNNING,
-            RunnerStatus.PAUSED,
-            RunnerStatus.STOPPING,
-        }
+        active_statuses = ACTIVE_RUNNER_STATUSES
         if updater is not None or (
             run_state is not None and run_state.runner_status in active_statuses
         ):
