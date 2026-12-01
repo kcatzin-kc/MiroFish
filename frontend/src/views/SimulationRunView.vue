@@ -120,12 +120,15 @@ const statusClass = computed(() => {
 })
 
 const statusText = computed(() => {
-  if (currentStatus.value === 'error') return 'Error'
-  if (currentStatus.value === 'completed') return 'Completed'
-  return 'Running'
+  if (currentStatus.value === 'error') return t('common.error')
+  if (currentStatus.value === 'completed') return t('common.completed')
+  if (currentStatus.value === 'saving-memory') return t('step3.savingMemory')
+  return t('common.running')
 })
 
-const isSimulating = computed(() => currentStatus.value === 'processing')
+const isSimulating = computed(() =>
+  currentStatus.value === 'processing' || currentStatus.value === 'saving-memory'
+)
 
 // --- Helpers ---
 const addLog = (msg) => {
@@ -425,6 +428,7 @@ onUnmounted(() => {
 }
 
 .status-indicator.processing .dot { background: #FF5722; animation: pulse 1s infinite; }
+.status-indicator.saving-memory .dot { background: #E6A700; animation: pulse 1s infinite; }
 .status-indicator.completed .dot { background: #4CAF50; }
 .status-indicator.error .dot { background: #F44336; }
 

@@ -23,9 +23,9 @@ from ..utils.logger import get_logger
 from ..utils.locale import get_locale, set_locale, t
 from ..utils.zep import (
     ZEP_HTTP_REQUEST_TIMEOUT_SECONDS,
-    ZEP_INGESTION_WAIT_TIMEOUT_SECONDS,
+    zep_ingestion_wait_timeout_seconds,
 )
-from .zep_graph_memory_updater import ZepGraphMemoryManager
+from .zep_graph_memory_updater import ZepGraphMemoryManager, ZepIngestionTimeout
 from .simulation_ipc import SimulationIPCClient, CommandType, IPCResponse
 
 logger = get_logger('mirofish.simulation_runner')
@@ -47,6 +47,22 @@ class RunnerStatus(str, Enum):
     STOPPED = "stopped"
     COMPLETED = "completed"
     FAILED = "failed"
+    # Platforms finished their rounds; Zep graph ingestion is still in progress.
+    # Terminal success is published only after that barrier, or as
+    # completed/stopped with memory_warning if the wait times out.
+    SAVING_MEMORY = "saving_memory"
+
+
+# Statuses that still own the simulation. Report generation and a second
+# start must wait. SAVING_MEMORY is non-terminal even though every platform
+# round is already done.
+ACTIVE_RUNNER_STATUSES = frozenset({
+    RunnerStatus.STARTING,
+    RunnerStatus.RUNNING,
+    RunnerStatus.PAUSED,
+    RunnerStatus.STOPPING,
+    RunnerStatus.SAVING_MEMORY,
+})
 
 
 class SimulationStopPending(TimeoutError):
@@ -148,6 +164,11 @@ class SimulationRunState:
     
     # 错误信息
     error: Optional[str] = None
+
+    # Set when Zep ingestion did not finish but the action log was kept so a
+    # report can still be generated. None means no warning.
+    memory_warning: Optional[str] = None
+    pending_episode_count: Optional[int] = None
     
     # 进程ID（用于停止）
     process_pid: Optional[int] = None
@@ -191,6 +212,34 @@ class SimulationRunState:
             "completed_at": self.completed_at,
             "error": self.error,
             "process_pid": self.process_pid,
+            **self._memory_fields(),
+        }
+
+    def _memory_fields(self) -> Dict[str, Any]:
+        """Expose the Zep barrier without changing runner_status for other states."""
+
+        pending_episodes = self.pending_episode_count
+        memory_pending = self.pending_episode_count
+        ingestion_pending = self.runner_status == RunnerStatus.SAVING_MEMORY
+        if ingestion_pending:
+            updater = ZepGraphMemoryManager.get_updater(self.simulation_id)
+            if updater is not None:
+                stats = updater.get_stats()
+                pending_episodes = int(stats.get("pending_episode_count") or 0)
+                buffered = sum(
+                    int(size)
+                    for size in (stats.get("buffer_sizes") or {}).values()
+                )
+                memory_pending = (
+                    pending_episodes
+                    + int(stats.get("queue_size") or 0)
+                    + buffered
+                )
+        return {
+            "memory_ingestion_pending": ingestion_pending,
+            "memory_warning": self.memory_warning,
+            "pending_episode_count": pending_episodes,
+            "memory_pending_count": memory_pending,
         }
     
     def to_detail_dict(self) -> Dict[str, Any]:
@@ -284,6 +333,66 @@ class SimulationRunner:
                 runner_status.value,
                 sync_error,
             )
+
+    @classmethod
+    def _accept_ingestion_timeout(
+        cls,
+        simulation_id: str,
+        state: SimulationRunState,
+        error: ZepIngestionTimeout,
+    ) -> None:
+        """Keep the action log when Zep does not finish processing episodes."""
+
+        logger.warning(
+            "Zep ingestion timed out with %s episode(s) pending; "
+            "keeping simulation actions for report generation: %s",
+            error.pending_count,
+            simulation_id,
+        )
+        ZepGraphMemoryManager.release_timed_out_updater(simulation_id)
+        cls._graph_memory_enabled.pop(simulation_id, None)
+        state.memory_warning = str(error)
+        state.pending_episode_count = error.pending_count
+        state.error = None
+
+    @classmethod
+    def _recover_orphaned_memory_save(cls, state: SimulationRunState) -> None:
+        """A restarted process has no updater. Do not leave the run stuck."""
+
+        if state.runner_status != RunnerStatus.SAVING_MEMORY:
+            return
+        simulation_id = state.simulation_id
+        process = cls._processes.get(simulation_id)
+        process_alive = process is not None and process.poll() is None
+        monitor = cls._monitor_threads.get(simulation_id)
+        monitor_alive = monitor is not None and monitor.is_alive()
+        updater = ZepGraphMemoryManager.get_updater(simulation_id)
+        if process_alive or monitor_alive or updater is not None:
+            return
+        pending = state.pending_episode_count
+        pending_label = pending if pending is not None else "unknown"
+        state.runner_status = RunnerStatus.COMPLETED
+        state.memory_warning = state.memory_warning or (
+            "Zep simulation ingestion was interrupted with "
+            f"{pending_label} episode(s) pending; the run was kept so a "
+            "report can still be generated"
+        )
+        state.error = None
+        state.twitter_running = False
+        state.reddit_running = False
+        if not state.completed_at:
+            state.completed_at = datetime.now().isoformat()
+        logger.warning(
+            "Recovered orphaned saving_memory run as completed-with-warning: "
+            "simulation_id=%s pending=%s",
+            simulation_id,
+            pending_label,
+        )
+        cls._save_run_state(state)
+        cls._sync_simulation_status(
+            simulation_id,
+            RunnerStatus.COMPLETED,
+        )
     
     @classmethod
     def get_run_state(cls, simulation_id: str) -> Optional[SimulationRunState]:
@@ -295,6 +404,7 @@ class SimulationRunner:
         state = cls._load_run_state(simulation_id)
         if state:
             cls._run_states[simulation_id] = state
+            cls._recover_orphaned_memory_save(state)
         return state
     
     @classmethod
@@ -331,6 +441,8 @@ class SimulationRunner:
                 completed_at=data.get("completed_at"),
                 error=data.get("error"),
                 process_pid=data.get("process_pid"),
+                memory_warning=data.get("memory_warning"),
+                pending_episode_count=data.get("pending_episode_count"),
             )
             
             # 加载最近动作
@@ -425,14 +537,8 @@ class SimulationRunner:
         # STARTING state makes every concurrent start fail closed.
         with cls._finalization_lock(simulation_id):
             existing = cls.get_run_state(simulation_id)
-            active_statuses = {
-                RunnerStatus.STARTING,
-                RunnerStatus.RUNNING,
-                RunnerStatus.PAUSED,
-                RunnerStatus.STOPPING,
-            }
             if (
-                existing and existing.runner_status in active_statuses
+                existing and existing.runner_status in ACTIVE_RUNNER_STATUSES
             ) or ZepGraphMemoryManager.get_updater(simulation_id) is not None:
                 raise ValueError(f"模拟已在运行或结束处理中: {simulation_id}")
             cls._save_run_state(state)
@@ -708,15 +814,12 @@ class SimulationRunner:
                     state.reddit_running = False
 
                     if cls._graph_memory_enabled.get(simulation_id, False):
-                        # STOPPING is a non-terminal ingestion barrier. The UI
-                        # and report API must not observe COMPLETED until every
-                        # accepted episode is processed by Zep Cloud.
-                        state.runner_status = RunnerStatus.STOPPING
+                        # saving_memory is a non-terminal ingestion barrier.
+                        # The UI and report API must not observe COMPLETED
+                        # until Zep finishes, or until the wait times out and
+                        # the action log is kept with a warning.
+                        state.runner_status = RunnerStatus.SAVING_MEMORY
                         cls._save_run_state(state)
-                        cls._sync_simulation_status(
-                            simulation_id,
-                            RunnerStatus.STOPPING,
-                        )
                         try:
                             ZepGraphMemoryManager.stop_updater(simulation_id)
                             cls._graph_memory_enabled.pop(simulation_id, None)
@@ -724,6 +827,26 @@ class SimulationRunner:
                                 "已停止图谱记忆更新: simulation_id=%s",
                                 simulation_id,
                             )
+                        except ZepIngestionTimeout as error:
+                            if desired_status == RunnerStatus.FAILED:
+                                logger.error(
+                                    "Zep ingestion timed out after the "
+                                    "simulation process failed: %s",
+                                    error,
+                                )
+                                extra = f"Zep图谱写入未完整完成: {error}"
+                                error_message = (
+                                    f"{error_message}; {extra}"
+                                    if error_message
+                                    else extra
+                                )
+                            else:
+                                cls._accept_ingestion_timeout(
+                                    simulation_id,
+                                    state,
+                                    error,
+                                )
+                                error_message = None
                         except Exception as error:
                             logger.error(f"停止图谱记忆更新器失败: {error}")
                             desired_status = RunnerStatus.FAILED
@@ -738,9 +861,17 @@ class SimulationRunner:
                         desired_status,
                         error_message,
                     )
+                    if state.memory_warning and desired_status != RunnerStatus.FAILED:
+                        logger.warning(
+                            "Zep ingestion incomplete; run kept for reporting: "
+                            "simulation_id=%s status=%s pending=%s",
+                            simulation_id,
+                            desired_status.value,
+                            state.pending_episode_count,
+                        )
                     if desired_status == RunnerStatus.COMPLETED:
                         logger.info(f"模拟完成: {simulation_id}")
-                    else:
+                    elif desired_status != RunnerStatus.STOPPED:
                         logger.error(f"模拟失败: {simulation_id}, error={state.error}")
                 cls._manual_stop_requests.discard(simulation_id)
             
@@ -826,6 +957,21 @@ class SimulationRunner:
                                             f"所有平台已结束，等待进程与图谱写入完成: "
                                             f"{state.simulation_id}"
                                         )
+                                        if (
+                                            graph_memory_enabled
+                                            and state.runner_status in {
+                                                RunnerStatus.STARTING,
+                                                RunnerStatus.RUNNING,
+                                                RunnerStatus.PAUSED,
+                                            }
+                                        ):
+                                            state.runner_status = (
+                                                RunnerStatus.SAVING_MEMORY
+                                            )
+                                            logger.info(
+                                                "平台已结束，正在写入图谱记忆: %s",
+                                                state.simulation_id,
+                                            )
                                 
                                 # 更新轮次信息（从 round_end 事件）
                                 elif event_type == "round_end":
@@ -980,12 +1126,7 @@ class SimulationRunner:
                 }
             )
             if (
-                state.runner_status not in [
-                    RunnerStatus.STARTING,
-                    RunnerStatus.RUNNING,
-                    RunnerStatus.PAUSED,
-                    RunnerStatus.STOPPING,
-                ]
+                state.runner_status not in ACTIVE_RUNNER_STATUSES
                 and not retrying_finalization
             ):
                 raise ValueError(
@@ -1025,7 +1166,7 @@ class SimulationRunner:
         ):
             wait_timeout = max(
                 30.0,
-                ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+                zep_ingestion_wait_timeout_seconds()
                 + ZEP_HTTP_REQUEST_TIMEOUT_SECONDS
                 + 5,
             )
@@ -1047,6 +1188,12 @@ class SimulationRunner:
                     try:
                         ZepGraphMemoryManager.stop_updater(simulation_id)
                         cls._graph_memory_enabled.pop(simulation_id, None)
+                    except ZepIngestionTimeout as error:
+                        cls._accept_ingestion_timeout(
+                            simulation_id,
+                            state,
+                            error,
+                        )
                     except Exception as error:
                         state.runner_status = RunnerStatus.FAILED
                         state.twitter_running = False
@@ -1507,12 +1654,7 @@ class SimulationRunner:
                 needs_finalization = bool(
                     (process is not None and process.poll() is None)
                     or updater is not None
-                    or state.runner_status in {
-                        RunnerStatus.STARTING,
-                        RunnerStatus.RUNNING,
-                        RunnerStatus.PAUSED,
-                        RunnerStatus.STOPPING,
-                    }
+                    or state.runner_status in ACTIVE_RUNNER_STATUSES
                 )
                 if needs_finalization:
                     cls.stop_simulation(simulation_id)

@@ -70,6 +70,15 @@ class Config:
             errors.append("ZEP_API_KEY 未配置")
         if os.environ.get("ZEP_API_URL"):
             errors.append("ZEP_API_URL 不受支持；MiroFish 仅连接 Zep Cloud")
+        ingestion_timeout = os.environ.get("ZEP_INGESTION_TIMEOUT_SECONDS")
+        if ingestion_timeout is not None and str(ingestion_timeout).strip() != "":
+            try:
+                if int(str(ingestion_timeout).strip()) <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append(
+                    "ZEP_INGESTION_TIMEOUT_SECONDS must be a positive integer"
+                )
         if cls.DEBUG:
             import warnings
             warnings.warn("Flask DEBUG mode is enabled. Do not use in production.", RuntimeWarning)

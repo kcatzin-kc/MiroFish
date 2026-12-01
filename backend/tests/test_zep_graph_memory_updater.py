@@ -5,10 +5,13 @@ from queue import Queue
 import pytest
 
 from app.services import zep_graph_memory_updater as updater_module
+from zep_cloud.core.api_error import ApiError as ZepApiError
+
 from app.services.zep_graph_memory_updater import (
     AgentActivity,
     ZepGraphMemoryManager,
     ZepGraphMemoryUpdater,
+    ZepIngestionTimeout,
 )
 
 
@@ -187,12 +190,80 @@ def test_pending_episode_wait_has_a_deadline(monkeypatch):
         processed=False
     )
     timestamps = iter([0.0, 2.0])
-    monkeypatch.setattr(updater_module, "ZEP_INGESTION_WAIT_TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("ZEP_INGESTION_TIMEOUT_SECONDS", "1")
     monkeypatch.setattr(updater_module.time, "time", lambda: next(timestamps))
     monkeypatch.setattr(updater_module.time, "sleep", lambda _seconds: None)
 
-    with pytest.raises(TimeoutError, match="pending"):
+    with pytest.raises(ZepIngestionTimeout, match="pending") as error:
         updater._wait_for_pending_episodes()
+    assert error.value.pending_count == 1
+
+
+def test_transient_api_error_is_retried_before_a_simulation_write_fails(monkeypatch):
+    calls = []
+
+    def add(**_kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise ZepApiError(status_code=503, body={"message": "unavailable"})
+        return SimpleNamespace(uuid_="episode-1")
+
+    updater = _updater(monkeypatch, add)
+    updater.WRITE_RETRY_INITIAL_DELAY = 0
+    monkeypatch.setattr(updater_module.time, "sleep", lambda _seconds: None)
+
+    updater._send_batch_activities([_activity()], "twitter")
+
+    assert len(calls) == 2
+    assert updater.get_stats()["failed_count"] == 0
+    assert updater.get_stats()["pending_episode_count"] == 1
+
+
+def test_permanent_api_error_is_not_retried_on_simulation_write(monkeypatch):
+    calls = []
+
+    def add(**_kwargs):
+        calls.append(True)
+        raise ZepApiError(status_code=400, body={"message": "bad episode"})
+
+    updater = _updater(monkeypatch, add)
+    monkeypatch.setattr(updater_module.time, "sleep", lambda _seconds: None)
+
+    updater._send_batch_activities([_activity()], "twitter")
+
+    assert len(calls) == 1
+    assert updater.get_stats()["failed_count"] == 1
+
+
+def test_episode_poll_keeps_retrying_transient_api_errors_until_the_deadline(
+    monkeypatch,
+):
+    def get(**_kwargs):
+        raise ZepApiError(status_code=503, body={"message": "unavailable"})
+
+    now = {"t": 0.0}
+
+    def fake_time():
+        return now["t"]
+
+    def fake_sleep(seconds):
+        now["t"] += float(seconds or 0)
+
+    updater = _updater(
+        monkeypatch,
+        lambda **_kwargs: SimpleNamespace(uuid_="episode-1"),
+    )
+    updater.client.graph.episode.get = get
+    updater._pending_episode_uuids = ["episode-1", "episode-2"]
+    monkeypatch.setenv("ZEP_INGESTION_TIMEOUT_SECONDS", "5")
+    monkeypatch.setattr(updater_module.time, "time", fake_time)
+    monkeypatch.setattr(updater_module.time, "sleep", fake_sleep)
+
+    with pytest.raises(ZepIngestionTimeout) as error:
+        updater._wait_for_pending_episodes()
+
+    assert error.value.pending_count == 2
+    assert "2" in str(error.value)
 
 
 def test_explicit_graph_destruction_can_discard_a_stopped_failed_updater():

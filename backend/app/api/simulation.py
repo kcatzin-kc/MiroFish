@@ -1508,7 +1508,8 @@ def start_simulation():
             "platform": "parallel",                // 可选: twitter / reddit / parallel (默认)
             "max_rounds": 100,                     // 可选: 最大模拟轮数，用于截断过长的模拟
             "enable_graph_memory_update": false,   // 可选: 是否将Agent活动动态更新到Zep图谱记忆
-            "force": false                         // 可选: 强制重新开始（会停止运行中的模拟并清理日志）
+            "force": false,                        // 可选: 强制重新开始（会停止运行中的模拟并清理日志）
+            "confirm_force": false                 // 写入记忆阶段必须为 true，才会接受 force
         }
 
     关于 force 参数：
@@ -1516,6 +1517,8 @@ def start_simulation():
         - 清理的内容包括：run_state.json, actions.jsonl, simulation.log 等
         - 不会清理配置文件（simulation_config.json）和 profile 文件
         - 适用于需要重新运行模拟的场景
+        - runner_status 为 saving_memory（或停止中且图谱写入未完成）时，
+          仅 force=true 会返回 409；必须同时传 confirm_force=true
 
     关于 enable_graph_memory_update：
         - 启用后，模拟中所有Agent的活动（发帖、评论、点赞等）都会实时更新到Zep图谱
@@ -1552,6 +1555,7 @@ def start_simulation():
         max_rounds = data.get('max_rounds')  # 可选：最大模拟轮数
         enable_graph_memory_update = data.get('enable_graph_memory_update', False)  # 可选：是否启用图谱记忆更新
         force = data.get('force', False)  # 可选：强制重新开始
+        confirm_force = data.get('confirm_force', False)
         if not isinstance(enable_graph_memory_update, bool):
             return jsonify({
                 "success": False,
@@ -1561,6 +1565,11 @@ def start_simulation():
             return jsonify({
                 "success": False,
                 "error": "force must be a JSON boolean",
+            }), 400
+        if not isinstance(confirm_force, bool):
+            return jsonify({
+                "success": False,
+                "error": "confirm_force must be a JSON boolean",
             }), 400
 
         # 验证 max_rounds 参数
@@ -1604,12 +1613,23 @@ def start_simulation():
             if is_prepared:
                 run_state = SimulationRunner.get_run_state(simulation_id)
                 updater = ZepGraphMemoryManager.get_updater(simulation_id)
+                in_memory_barrier = bool(
+                    run_state
+                    and run_state.runner_status == RunnerStatus.SAVING_MEMORY
+                )
+                if force and in_memory_barrier and not confirm_force:
+                    return jsonify({
+                        "success": False,
+                        "error": t('api.savingMemoryForceHint'),
+                        "saving_memory": True,
+                    }), 409
                 needs_finalization = bool(
                     run_state
                     and run_state.runner_status in {
                         RunnerStatus.RUNNING,
                         RunnerStatus.PAUSED,
                         RunnerStatus.STOPPING,
+                        RunnerStatus.SAVING_MEMORY,
                         RunnerStatus.FAILED,
                     }
                     and (
@@ -1618,6 +1638,7 @@ def start_simulation():
                             RunnerStatus.RUNNING,
                             RunnerStatus.PAUSED,
                             RunnerStatus.STOPPING,
+                            RunnerStatus.SAVING_MEMORY,
                         }
                         or updater is not None
                     )

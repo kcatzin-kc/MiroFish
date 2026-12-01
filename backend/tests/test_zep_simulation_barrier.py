@@ -16,6 +16,10 @@ from app.services.simulation_runner import (
     SimulationRunner,
     SimulationStopPending,
 )
+from app.services.zep_graph_memory_updater import (
+    ZepGraphMemoryManager,
+    ZepIngestionTimeout,
+)
 
 
 def test_manual_stop_surfaces_graph_ingestion_failure(monkeypatch):
@@ -80,6 +84,35 @@ def test_platform_completion_does_not_publish_terminal_success_before_barrier(
 
     assert state.twitter_completed is True
     assert state.runner_status == RunnerStatus.RUNNING
+
+
+def test_platform_completion_publishes_saving_memory_while_graph_write_is_open(
+    monkeypatch, tmp_path
+):
+    simulation_id = "sim-saving"
+    sim_dir = tmp_path / simulation_id / "twitter"
+    sim_dir.mkdir(parents=True)
+    log_path = sim_dir / "actions.jsonl"
+    log_path.write_text(
+        '{"event_type":"simulation_end","total_rounds":1,"total_actions":0}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(SimulationRunner, "RUN_STATE_DIR", str(tmp_path))
+    state = SimulationRunState(
+        simulation_id=simulation_id,
+        runner_status=RunnerStatus.RUNNING,
+        twitter_running=True,
+    )
+    SimulationRunner._graph_memory_enabled[simulation_id] = True
+    try:
+        SimulationRunner._read_action_log(str(log_path), 0, state, "twitter")
+        assert state.twitter_completed is True
+        assert state.runner_status == RunnerStatus.SAVING_MEMORY
+        payload = state.to_dict()
+        assert payload["memory_ingestion_pending"] is True
+        assert payload["runner_status"] == "saving_memory"
+    finally:
+        SimulationRunner._graph_memory_enabled.pop(simulation_id, None)
 
 
 def test_manual_stop_timeout_leaves_monitor_owned_state_stopping(monkeypatch):
@@ -194,7 +227,7 @@ def test_stop_api_keeps_pending_finalization_out_of_failed_state(monkeypatch):
 
 @pytest.mark.parametrize(
     "field",
-    ["force", "enable_graph_memory_update"],
+    ["force", "enable_graph_memory_update", "confirm_force"],
 )
 def test_simulation_start_rejects_string_booleans(field):
     app = Flask(__name__)
@@ -271,6 +304,70 @@ def test_force_restart_does_not_continue_while_old_ingestion_is_pending(monkeypa
 
     assert status == 409
     assert response.get_json()["pending"] is True
+    assert cleanup_called == []
+
+
+def test_force_restart_during_saving_memory_requires_explicit_confirmation(
+    monkeypatch,
+):
+    simulation = SimpleNamespace(
+        simulation_id="sim-saving",
+        project_id="proj-1",
+        graph_id="graph-1",
+        status=SimulationStatus.RUNNING,
+    )
+    cleanup_called = []
+    stop_called = []
+    monkeypatch.setattr(
+        simulation_api,
+        "SimulationManager",
+        lambda: SimpleNamespace(
+            get_simulation=lambda _simulation_id: simulation,
+            _save_simulation_state=lambda _state: None,
+        ),
+    )
+    monkeypatch.setattr(
+        simulation_api,
+        "_check_simulation_prepared",
+        lambda _simulation_id: (True, {}),
+    )
+    monkeypatch.setattr(
+        simulation_api.SimulationRunner,
+        "get_run_state",
+        classmethod(
+            lambda _cls, _simulation_id: SimpleNamespace(
+                runner_status=RunnerStatus.SAVING_MEMORY
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        simulation_api.SimulationRunner,
+        "stop_simulation",
+        classmethod(lambda _cls, _simulation_id: stop_called.append(True)),
+    )
+    monkeypatch.setattr(
+        simulation_api.SimulationRunner,
+        "cleanup_simulation_logs",
+        classmethod(lambda _cls, _simulation_id: cleanup_called.append(True)),
+    )
+    monkeypatch.setattr(
+        simulation_api.ZepGraphMemoryManager,
+        "get_updater",
+        classmethod(lambda _cls, _simulation_id: object()),
+    )
+
+    app = Flask(__name__)
+    with app.test_request_context(
+        "/api/simulation/start",
+        method="POST",
+        json={"simulation_id": "sim-saving", "force": True},
+    ):
+        response, status = simulation_api.start_simulation()
+
+    body = response.get_json()
+    assert status == 409
+    assert body["saving_memory"] is True
+    assert stop_called == []
     assert cleanup_called == []
 
 
@@ -486,3 +583,103 @@ def test_shutdown_drain_failure_remains_failed_and_retryable(monkeypatch):
         SimulationRunner._cleanup_done = False
         SimulationRunner._graph_memory_enabled.pop(simulation_id, None)
         SimulationRunner._manual_stop_requests.discard(simulation_id)
+
+
+def test_ingestion_timeout_keeps_actions_and_stops_with_warning(
+    monkeypatch, tmp_path
+):
+    simulation_id = "sim-timeout-warn"
+    actions = tmp_path / simulation_id / "twitter" / "actions.jsonl"
+    actions.parent.mkdir(parents=True)
+    actions.write_text(
+        '{"agent_id":1,"action_type":"CREATE_POST","action_args":{"content":"kept"}}\n',
+        encoding="utf-8",
+    )
+    state = SimulationRunState(
+        simulation_id=simulation_id,
+        runner_status=RunnerStatus.RUNNING,
+    )
+
+    class StoppedUpdater:
+        graph_id = "graph-1"
+        _running = False
+        _worker_thread = None
+        _pending_episode_uuids = ["ep-1", "ep-2"]
+
+    monkeypatch.setattr(
+        SimulationRunner,
+        "get_run_state",
+        classmethod(lambda _cls, _simulation_id: state),
+    )
+    monkeypatch.setattr(
+        SimulationRunner,
+        "_save_run_state",
+        classmethod(lambda _cls, _state: None),
+    )
+    monkeypatch.setattr(
+        SimulationRunner,
+        "_sync_simulation_status",
+        classmethod(lambda _cls, *_args, **_kwargs: None),
+    )
+    monkeypatch.setattr(
+        runner_module.ZepGraphMemoryManager,
+        "stop_updater",
+        classmethod(
+            lambda _cls, _simulation_id: (_ for _ in ()).throw(
+                ZepIngestionTimeout(2)
+            )
+        ),
+    )
+    ZepGraphMemoryManager._updaters[simulation_id] = StoppedUpdater()
+    SimulationRunner._graph_memory_enabled[simulation_id] = True
+    SimulationRunner._monitor_threads.pop(simulation_id, None)
+    SimulationRunner._processes.pop(simulation_id, None)
+    try:
+        result = SimulationRunner.stop_simulation(simulation_id)
+        assert result.runner_status == RunnerStatus.STOPPED
+        assert result.error is None
+        assert result.pending_episode_count == 2
+        assert "2" in result.memory_warning
+        assert simulation_id not in ZepGraphMemoryManager._updaters
+        assert actions.read_text(encoding="utf-8").startswith('{"agent_id":1')
+    finally:
+        ZepGraphMemoryManager._updaters.pop(simulation_id, None)
+        SimulationRunner._graph_memory_enabled.pop(simulation_id, None)
+        SimulationRunner._manual_stop_requests.discard(simulation_id)
+
+
+def test_orphaned_saving_memory_run_is_completed_with_warning(
+    monkeypatch, tmp_path
+):
+    simulation_id = "sim-orphan"
+    actions = tmp_path / simulation_id / "reddit" / "actions.jsonl"
+    actions.parent.mkdir(parents=True)
+    actions.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(SimulationRunner, "RUN_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        SimulationRunner,
+        "_sync_simulation_status",
+        classmethod(lambda _cls, *_args, **_kwargs: None),
+    )
+    state = SimulationRunState(
+        simulation_id=simulation_id,
+        runner_status=RunnerStatus.SAVING_MEMORY,
+        pending_episode_count=13,
+    )
+    SimulationRunner._save_run_state(state)
+    SimulationRunner._run_states.pop(simulation_id, None)
+    SimulationRunner._processes.pop(simulation_id, None)
+    SimulationRunner._monitor_threads.pop(simulation_id, None)
+    ZepGraphMemoryManager._updaters.pop(simulation_id, None)
+    try:
+        loaded = SimulationRunner.get_run_state(simulation_id)
+        assert loaded.runner_status == RunnerStatus.COMPLETED
+        assert loaded.error is None
+        assert "13" in loaded.memory_warning
+        assert actions.exists()
+        payload = loaded.to_dict()
+        assert payload["memory_ingestion_pending"] is False
+        assert payload["memory_warning"]
+        assert payload["pending_episode_count"] == 13
+    finally:
+        SimulationRunner._run_states.pop(simulation_id, None)

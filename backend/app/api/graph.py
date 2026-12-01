@@ -23,7 +23,11 @@ from ..utils.zep_lifecycle import get_graph_readers, graph_lifecycle_lock
 from ..models.task import TaskManager, TaskStatus
 from ..models.project import ProjectManager, ProjectStatus
 from ..services.simulation_manager import SimulationManager
-from ..services.simulation_runner import SimulationRunner, RunnerStatus
+from ..services.simulation_runner import (
+    ACTIVE_RUNNER_STATUSES,
+    RunnerStatus,
+    SimulationRunner,
+)
 from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
 from ..utils.llm_client import LLMResponseError
 
@@ -58,12 +62,7 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
             active.add(simulation_id)
         finally:
             finalization_lock.release()
-    active_runner_statuses = {
-        RunnerStatus.STARTING,
-        RunnerStatus.RUNNING,
-        RunnerStatus.PAUSED,
-        RunnerStatus.STOPPING,
-    }
+    active_runner_statuses = ACTIVE_RUNNER_STATUSES
     for simulation in SimulationManager().list_simulations():
         if simulation.graph_id != graph_id:
             continue

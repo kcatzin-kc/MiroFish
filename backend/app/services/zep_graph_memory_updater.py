@@ -14,12 +14,24 @@ from ..config import Config
 from ..utils.logger import get_logger
 from ..utils.locale import get_locale, set_locale
 from ..utils.zep import (
-    ZEP_INGESTION_WAIT_TIMEOUT_SECONDS,
     call_zep_read_with_retry,
     get_zep_client,
+    is_retryable_zep_error,
+    zep_ingestion_wait_timeout_seconds,
 )
 
 logger = get_logger('mirofish.zep_graph_memory_updater')
+
+
+class ZepIngestionTimeout(TimeoutError):
+    """Zep accepted episodes but did not finish processing them in time."""
+
+    def __init__(self, pending_count: int):
+        self.pending_count = pending_count
+        super().__init__(
+            f"Zep simulation ingestion timed out with {pending_count} "
+            "episode(s) pending"
+        )
 
 
 @dataclass
@@ -235,6 +247,13 @@ class ZepGraphMemoryUpdater:
     
     # 发送间隔（秒），避免请求过快
     SEND_INTERVAL = 0.5
+
+    # Bounded retries for transient Zep ApiErrors (408/429/5xx) and transport
+    # failures while adding an episode. A retried 5xx can duplicate an episode
+    # if Zep committed the first attempt; after WRITE_RETRY_ATTEMPTS the batch
+    # is recorded as failed and is not replayed indefinitely.
+    WRITE_RETRY_ATTEMPTS = 3
+    WRITE_RETRY_INITIAL_DELAY = 2.0
     
     # Zep recommends keeping an episode below 10,000 characters. Leave room
     # for future source formatting changes.
@@ -312,7 +331,7 @@ class ZepGraphMemoryUpdater:
     
     def stop(self):
         """Drain the worker, flush tail events, and wait for Cloud ingestion."""
-        deadline = time.time() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        deadline = time.time() + zep_ingestion_wait_timeout_seconds()
         # Serialize the accepting->closed transition with add_activity's
         # check+enqueue operation. This closes the small race where a producer
         # could enqueue after both the worker and final flush had exited.
@@ -469,6 +488,30 @@ class ZepGraphMemoryUpdater:
             payloads.append((current_activities, "\n".join(current_lines)))
         return payloads
 
+    def _add_episode_with_retry(self, **kwargs):
+        """Add one episode, retrying transient Zep/transport errors with backoff."""
+
+        delay = self.WRITE_RETRY_INITIAL_DELAY
+        for attempt in range(1, self.WRITE_RETRY_ATTEMPTS + 1):
+            try:
+                return self.client.graph.add(**kwargs)
+            except Exception as error:
+                if (
+                    attempt == self.WRITE_RETRY_ATTEMPTS
+                    or not is_retryable_zep_error(error)
+                ):
+                    raise
+                logger.warning(
+                    "Transient Zep error adding simulation episode "
+                    "(attempt %s/%s): %s",
+                    attempt,
+                    self.WRITE_RETRY_ATTEMPTS,
+                    error,
+                )
+                time.sleep(delay)
+                delay = min(delay * 2, 30.0)
+        raise AssertionError("unreachable")
+
     def _send_batch_activities(
         self,
         activities: List[AgentActivity],
@@ -491,7 +534,7 @@ class ZepGraphMemoryUpdater:
             if deadline is not None and time.time() >= deadline:
                 raise _DrainDeadlineExceeded(processed_count)
             try:
-                episode = self.client.graph.add(
+                episode = self._add_episode_with_retry(
                     graph_id=self.graph_id,
                     type="text",
                     data=combined_text,
@@ -530,9 +573,8 @@ class ZepGraphMemoryUpdater:
                 logger.debug(f"批量内容预览: {combined_text[:200]}...")
 
             except Exception as e:
-                # graph.add has no idempotency key. Replaying an ambiguous
-                # response can duplicate extracted facts, so fail closed and
-                # surface the incomplete batch to SimulationRunner.
+                # graph.add has no idempotency key. Transient ApiErrors are
+                # retried above; anything still failing is not replayed.
                 logger.error(f"批量发送到Zep失败，未自动重放非幂等写入: {e}")
                 self._failed_count += 1
                 self._failed_batches.append({
@@ -602,22 +644,40 @@ class ZepGraphMemoryUpdater:
             return
 
         if deadline is None:
-            deadline = time.time() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+            deadline = time.time() + zep_ingestion_wait_timeout_seconds()
+        backoff = 2.0
         while pending:
             if time.time() >= deadline:
-                raise TimeoutError(
-                    f"Zep simulation ingestion timed out with {len(pending)} "
-                    "episode(s) pending"
-                )
+                raise ZepIngestionTimeout(len(pending))
             for episode_uuid in list(pending):
-                episode = call_zep_read_with_retry(
-                    lambda: self.client.graph.episode.get(uuid_=episode_uuid),
-                    operation_name=f"poll simulation episode {episode_uuid}",
-                )
+                if time.time() >= deadline:
+                    break
+                try:
+                    episode = call_zep_read_with_retry(
+                        lambda uuid_=episode_uuid: self.client.graph.episode.get(
+                            uuid_=uuid_
+                        ),
+                        operation_name=f"poll simulation episode {episode_uuid}",
+                        sleep=time.sleep,
+                    )
+                except Exception as error:
+                    if not is_retryable_zep_error(error):
+                        raise
+                    logger.warning(
+                        "Transient Zep error while polling episode %s: %s",
+                        episode_uuid,
+                        error,
+                    )
+                    delay = min(backoff, max(0.0, deadline - time.time()))
+                    if delay:
+                        time.sleep(delay)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+                backoff = 2.0
                 if getattr(episode, "processed", False):
-                    pending.remove(episode_uuid)
-            if pending:
-                time.sleep(3)
+                    pending.discard(episode_uuid)
+            if pending and time.time() < deadline:
+                time.sleep(min(3.0, max(0.0, deadline - time.time())))
         self._pending_episode_uuids = []
     
     def get_stats(self) -> Dict[str, Any]:
@@ -726,6 +786,36 @@ class ZepGraphMemoryManager:
         )
         return True
     
+    @classmethod
+    def release_timed_out_updater(cls, simulation_id: str) -> int:
+        """Drop an updater after the ingestion wait timed out.
+
+        The worker must already be stopped. Leaving the updater registered
+        would keep report generation blocked even though the run's actions
+        are still on disk.
+        """
+
+        with cls._lock:
+            updater = cls._updaters.get(simulation_id)
+            if updater is None:
+                return 0
+            worker_alive = bool(
+                updater._worker_thread and updater._worker_thread.is_alive()
+            )
+            if updater._running or worker_alive:
+                raise RuntimeError(
+                    f"Zep updater for {simulation_id} is still active"
+                )
+            pending = len(updater._pending_episode_uuids)
+            cls._updaters.pop(simulation_id, None)
+        logger.warning(
+            "Released Zep updater after ingestion timeout: "
+            "simulation_id=%s pending_episodes=%s",
+            simulation_id,
+            pending,
+        )
+        return pending
+
     @classmethod
     def stop_updater(cls, simulation_id: str):
         """停止并移除模拟的更新器"""

@@ -295,3 +295,39 @@ def test_report_reader_lease_blocks_graph_start_and_delete(monkeypatch):
     finally:
         if report_id:
             unregister_graph_reader("graph-1", report_id)
+
+
+def test_report_generation_waits_while_memory_is_saving(monkeypatch):
+    simulation = SimpleNamespace(project_id="proj-1", graph_id="graph-1")
+    monkeypatch.setattr(
+        report_api,
+        "SimulationManager",
+        lambda: SimpleNamespace(
+            get_simulation=lambda _simulation_id: simulation
+        ),
+    )
+    monkeypatch.setattr(
+        report_api.SimulationRunner,
+        "get_run_state",
+        classmethod(
+            lambda _cls, _simulation_id: SimpleNamespace(
+                runner_status=RunnerStatus.SAVING_MEMORY
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        report_api.ZepGraphMemoryManager,
+        "get_updater",
+        classmethod(lambda _cls, _simulation_id: None),
+    )
+
+    app = Flask(__name__)
+    with app.test_request_context(
+        "/api/report/generate",
+        method="POST",
+        json={"simulation_id": "sim-1"},
+    ):
+        body, status = _json_result(report_api.generate_report())
+
+    assert status == 409
+    assert body["ingestion_pending"] is False

@@ -100,13 +100,27 @@ def test_zep_client_uses_internal_timeout_and_ignores_env_overrides(monkeypatch)
         "timeout": zep.ZEP_HTTP_REQUEST_TIMEOUT_SECONDS,
     }]
     assert zep.ZEP_HTTP_REQUEST_TIMEOUT_SECONDS == 60.0
-    assert zep.ZEP_INGESTION_WAIT_TIMEOUT_SECONDS == 600
+    assert zep.zep_ingestion_wait_timeout_seconds() == 1
     zep.clear_zep_client_cache()
 
 
-def test_zep_timeout_policy_is_not_exposed_in_env_example():
-    env_example = Path(__file__).resolve().parents[2] / ".env.example"
-    contents = env_example.read_text(encoding="utf-8")
+def test_ingestion_timeout_defaults_to_1800_seconds(monkeypatch):
+    monkeypatch.delenv("ZEP_INGESTION_TIMEOUT_SECONDS", raising=False)
+    assert zep.zep_ingestion_wait_timeout_seconds() == 1800
 
-    assert "ZEP_REQUEST_TIMEOUT_SECONDS" not in contents
-    assert "ZEP_INGESTION_TIMEOUT_SECONDS" not in contents
+    monkeypatch.setenv("ZEP_INGESTION_TIMEOUT_SECONDS", "2400")
+    assert zep.zep_ingestion_wait_timeout_seconds() == 2400
+
+    monkeypatch.setenv("ZEP_INGESTION_TIMEOUT_SECONDS", "nope")
+    assert zep.zep_ingestion_wait_timeout_seconds() == 1800
+
+
+def test_zep_ingestion_timeout_is_documented():
+    root = Path(__file__).resolve().parents[2]
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+
+    assert "ZEP_REQUEST_TIMEOUT_SECONDS" not in env_example
+    assert "ZEP_INGESTION_TIMEOUT_SECONDS" in env_example
+    assert "1800" in env_example
+    assert "ZEP_INGESTION_TIMEOUT_SECONDS" in readme
